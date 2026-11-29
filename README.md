@@ -1,0 +1,182 @@
+# 接入口定位 API
+
+终端掉线后，值班员从汇聚交换机出发，按 **VLAN + MAC + 故障时刻** 逐跳追到故障时
+终端所接的接入端口。FastAPI + SQLite，Docker Compose 一键启动。
+
+## 定位规则
+
+1. 每一跳只认该交换机**截至故障时刻最后采到的 MAC 整表**；整表在故障时刻已到期、
+   或表内没有该 MAC/VLAN 表项，就停在这台交换机。
+2. 命中的端口若在 **(采表时刻, 故障时刻]** 区间内有任何改接登记，该表项不可信——
+   **即使之后又接回原处**——同样停在这台交换机；其他端口的改接不影响本跳。
+3. 端口去向取**故障时刻生效**的接线登记：`terminal` → 定位成功，报交换机与端口；
+   `switch` → 沿交换机间链路走到下一台，重复上述过程。
+4. 回到已访问过的交换机（环路）或证据断开时，返回**已走路径**和
+   **首个需复查的交换机**及原因。
+
+## 数据模型（SQLite 保存两类历史）
+
+| 表 | 内容 |
+|---|---|
+| `port_links` | 端口接线登记史：端口接终端还是另一台交换机、对端、**生效时刻**（同一端口多次登记即改接历史） |
+| `mac_tables` + `mac_entries` | 每台交换机补报的 MAC 整表史：**采集时刻、到期时刻** + 全部 (MAC, VLAN, 端口) 表项 |
+
+## 启动
+
+```bash
+docker compose up --build        # 服务监听 http://localhost:8000
+```
+
+环境变量：`DB_PATH`（SQLite 路径，默认容器内 `/data/locator.db`，已挂卷持久化）、
+`DEFAULT_START_SWITCH`（定位缺省起始汇聚交换机，默认 `agg-sw`）。
+
+本地开发（不用 Docker）：
+
+```bash
+pip install -r requirements-dev.txt
+uvicorn app.main:app --reload    # 交互文档 http://localhost:8000/docs
+python -m pytest tests/ -v       # 场景测试
+```
+
+## API 一览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/api/links` | 登记端口接线（终端/交换机 + 生效时刻），可多次登记构成历史 |
+| GET | `/api/links?switch=&port=` | 接线登记史审计 |
+| POST | `/api/mac-tables` | 补报一台交换机的 MAC 整表（采集/到期时刻 + 表项） |
+| GET | `/api/mac-tables?switch=`、`/api/mac-tables/{id}` | 整表史审计 |
+| POST | `/api/locate` | 按 VLAN+MAC+故障时刻逐跳定位 |
+| GET | `/healthz` | 健康检查 |
+
+时间一律 ISO 8601（建议带时区，如 `+08:00`；裸时间按 UTC 处理）。MAC 支持
+`00:11:22:33:44:55`、`00-11-22-33-44-55`、`0011.2233.4455` 等写法，入库统一规范化。
+
+## 示例一：查到接入口
+
+灌数（拓扑：`agg-sw Gi1/0/1 <-> acc-sw-1`，`acc-sw-1 Gi1/0/5 -> 终端`）：
+
+```bash
+# 1) 登记接线（08:00 生效）
+curl -X POST localhost:8000/api/links -H 'Content-Type: application/json' -d '{
+  "switch": "agg-sw", "port": "Gi1/0/1", "link_type": "switch",
+  "neighbor_switch": "acc-sw-1", "neighbor_port": "Gi0/1",
+  "effective_from": "2026-11-29T08:00:00+08:00"}'
+curl -X POST localhost:8000/api/links -H 'Content-Type: application/json' -d '{
+  "switch": "acc-sw-1", "port": "Gi1/0/5", "link_type": "terminal",
+  "effective_from": "2026-11-29T08:00:00+08:00"}'
+
+# 2) 补报整表
+curl -X POST localhost:8000/api/mac-tables -H 'Content-Type: application/json' -d '{
+  "switch": "agg-sw",
+  "collected_at": "2026-11-29T09:50:00+08:00",
+  "expires_at":   "2026-11-29T10:50:00+08:00",
+  "entries": [{"mac": "00:11:22:33:44:55", "vlan": 10, "port": "Gi1/0/1"}]}'
+curl -X POST localhost:8000/api/mac-tables -H 'Content-Type: application/json' -d '{
+  "switch": "acc-sw-1",
+  "collected_at": "2026-11-29T09:52:00+08:00",
+  "expires_at":   "2026-11-29T10:52:00+08:00",
+  "entries": [{"mac": "00:11:22:33:44:55", "vlan": 10, "port": "Gi1/0/5"}]}'
+
+# 3) 定位：10:00 掉线的终端
+curl -X POST localhost:8000/api/locate -H 'Content-Type: application/json' -d '{
+  "mac": "00:11:22:33:44:55", "vlan": 10,
+  "fault_time": "2026-11-29T10:00:00+08:00"}'
+```
+
+响应（已定位，路径两跳）：
+
+```json
+{
+  "query": {"mac": "00:11:22:33:44:55", "vlan": 10,
+            "fault_time": "2026-11-29T02:00:00Z", "start_switch": "agg-sw"},
+  "status": "located",
+  "location": {"switch": "acc-sw-1", "port": "Gi1/0/5"},
+  "path": [
+    {"hop": 1, "switch": "agg-sw", "table_id": 1,
+     "table_collected_at": "2026-11-29T01:50:00Z",
+     "table_expires_at": "2026-11-29T02:50:00Z",
+     "out_port": "Gi1/0/1", "link_type": "switch",
+     "next_switch": "acc-sw-1", "next_port": "Gi0/1"},
+    {"hop": 2, "switch": "acc-sw-1", "table_id": 2,
+     "table_collected_at": "2026-11-29T01:52:00Z",
+     "table_expires_at": "2026-11-29T02:52:00Z",
+     "out_port": "Gi1/0/5", "link_type": "terminal"}
+  ],
+  "review": null
+}
+```
+
+## 示例二：中途停下（整表到期）
+
+`agg-sw` 的整表把 `aa:bb:cc:dd:ee:ff/20` 指向 `Gi1/0/2`（接 `acc-sw-2`），但
+`acc-sw-2` 最后一份整表 09:30 就已到期，早于 10:00 的故障时刻：
+
+```bash
+curl -X POST localhost:8000/api/links -H 'Content-Type: application/json' -d '{
+  "switch": "agg-sw", "port": "Gi1/0/2", "link_type": "switch",
+  "neighbor_switch": "acc-sw-2", "effective_from": "2026-11-29T08:00:00+08:00"}'
+curl -X POST localhost:8000/api/mac-tables -H 'Content-Type: application/json' -d '{
+  "switch": "agg-sw",
+  "collected_at": "2026-11-29T09:50:00+08:00",
+  "expires_at":   "2026-11-29T10:50:00+08:00",
+  "entries": [{"mac": "aa:bb:cc:dd:ee:ff", "vlan": 20, "port": "Gi1/0/2"}]}'
+curl -X POST localhost:8000/api/mac-tables -H 'Content-Type: application/json' -d '{
+  "switch": "acc-sw-2",
+  "collected_at": "2026-11-29T08:30:00+08:00",
+  "expires_at":   "2026-11-29T09:30:00+08:00",
+  "entries": [{"mac": "aa:bb:cc:dd:ee:ff", "vlan": 20, "port": "Gi1/0/2"}]}'
+
+curl -X POST localhost:8000/api/locate -H 'Content-Type: application/json' -d '{
+  "mac": "aa:bb:cc:dd:ee:ff", "vlan": 20,
+  "fault_time": "2026-11-29T10:00:00+08:00"}'
+```
+
+响应（停在 acc-sw-2，给出已走路径和需复查的交换机）：
+
+```json
+{
+  "status": "stopped",
+  "location": null,
+  "path": [
+    {"hop": 1, "switch": "agg-sw", "table_id": 3, "out_port": "Gi1/0/2",
+     "link_type": "switch", "next_switch": "acc-sw-2", "next_port": null,
+     "table_collected_at": "2026-11-29T01:50:00Z",
+     "table_expires_at": "2026-11-29T02:50:00Z"},
+    {"hop": 2, "switch": "acc-sw-2", "table_id": 4,
+     "table_collected_at": "2026-11-29T00:30:00Z",
+     "table_expires_at": "2026-11-29T01:30:00Z", "stopped_here": true}
+  ],
+  "review": {
+    "switch": "acc-sw-2",
+    "reason": "mac_table_expired",
+    "detail": "acc-sw-2 最后一份整表（#4）采于 2026-11-29T00:30:00Z，2026-11-29T01:30:00Z 已到期，早于故障时刻，不可采信"
+  }
+}
+```
+
+一条命令跑完两个示例（服务已启动时）：
+
+```bash
+bash scripts/demo.sh
+```
+
+## 停下原因（review.reason）
+
+| reason | 含义 |
+|---|---|
+| `no_mac_table` | 该机在故障时刻前没有任何整表采集记录 |
+| `mac_table_expired` | 最后一份整表在故障时刻已到期 |
+| `mac_not_found` | 整表中没有该 MAC/VLAN 表项 |
+| `port_recabled` | 命中端口在采表后至故障时刻有改接登记（含接回原处） |
+| `no_cabling_record` | 命中端口在故障时刻前没有任何接线登记 |
+| `loop_detected` | 沿交换机间链路回到已访问的交换机，成环 |
+| `max_hops_exceeded` | 跳数超过安全上限（64），保险丝 |
+
+## 设计说明与限制
+
+- 两类历史只增不改（append-only），改接通过新登记体现，便于事后复核。
+- 改接失效窗口为 (采表时刻, 故障时刻]：采表时刻本身的登记不算"采表后"。
+- 每跳只查本机整表与本机端口登记，不校验对端交换机的反向登记（可作为后续增强）。
+- SQLite 单文件足够值班查询量级；如多实例并发写入量大，可平滑替换为外部数据库
+  （持久层集中在 `app/db.py`）。

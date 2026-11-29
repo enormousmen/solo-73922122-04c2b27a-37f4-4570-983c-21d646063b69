@@ -1,0 +1,23 @@
+services:
+  locator:
+    build: .
+    image: port-locator:latest
+    container_name: port-locator
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/locator.db          # SQLite 落盘位置（卷内）
+      DEFAULT_START_SWITCH: agg-sw       # /api/locate 缺省起始汇聚交换机
+    volumes:
+      - locator-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  locator-data:

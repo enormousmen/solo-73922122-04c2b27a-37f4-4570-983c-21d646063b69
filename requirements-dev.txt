@@ -1,0 +1,4 @@
+# 仅本地跑测试需要（镜像不安装）
+-r requirements.txt
+pytest>=8.0
+httpx>=0.27
