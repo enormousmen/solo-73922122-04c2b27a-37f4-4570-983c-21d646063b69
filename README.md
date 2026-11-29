@@ -28,7 +28,8 @@ docker compose up --build        # 服务监听 http://localhost:8000
 ```
 
 环境变量：`DB_PATH`（SQLite 路径，默认容器内 `/data/locator.db`，已挂卷持久化）、
-`DEFAULT_START_SWITCH`（定位缺省起始汇聚交换机，默认 `agg-sw`）。
+`DEFAULT_START_SWITCH`（定位缺省起始汇聚交换机，默认 `agg-sw`）、
+`LOCATE_HOP_DELAY`（演示用每跳停顿秒数，默认 `0` 关闭，详见下文）。
 
 本地开发（不用 Docker）：
 
@@ -161,6 +162,45 @@ curl -X POST localhost:8000/api/locate -H 'Content-Type: application/json' -d '{
 bash scripts/demo.sh
 ```
 
+## 定位进行中的补报：快照一致性
+
+一次 `/api/locate` 是多跳循环（选整表 → 核对改接 → 查生效接线 → 追查下一台）。
+值班时整表补报和接线登记随时可能提交，若每一跳都即时读库，就会把"本次定位
+开始后的新历史"和"开始前的旧历史"混用，产生两类误报：
+
+1. **旧整表 + 新接线**：前一跳用的是旧表，后一跳读到中途补报的新整表/新登记，
+   在命中端口上误报 `port_recabled`；
+2. **后续交换机误报缺项**：中途补报的整表/登记把追查引向定位开始时还没有证据
+   的交换机，进而在该机误报 `no_mac_table` 或 `mac_not_found`。
+
+修复约定（实现见 `Database.snapshot()` 与 `trace.locate()`）：
+
+- **每次定位以首次读取历史时已提交的记录为准**。定位开始时取一份快照水位
+  （`port_links`、`mac_tables` 各自当时的最大行 id），本次定位的整表选择、
+  改接核对、生效接线查询和后续交换机追查全部只读快照水位以内的记录。
+- 定位进行中提交的整表补报 / 接线登记**照常返回成功（201）**，但不影响本次
+  定位的结论——哪怕补录的采集时刻或生效时刻早于故障时刻。
+- 补录数据只对**提交完成之后才开始读取历史的新查询**按原规则生效；再发起一次
+  `/api/locate` 就会看到它们。
+- 快照只基于自增行 id，不依赖系统时钟；不改表结构、不改变 API，现有 SQLite
+  数据卷直接可用。
+
+可重复的交错读写演示（自带本地服务与临时库，跑完即停；三个场景各用独立
+交换机命名空间，`--remote` 模式对 append-only 数据卷重复执行结论也稳定）：
+
+```bash
+bash scripts/demo-interleaving.sh                 # 本地模式
+# 或对 docker compose 启动的服务（先把 LOCATE_HOP_DELAY 临时设为 0.4）：
+BASE=http://localhost:8000 bash scripts/demo-interleaving.sh --remote
+```
+
+脚本对每个场景都断言：进行中的定位按开始时的快照正常报接入口（9 项断言），
+而定位结束后的新查询才按补录后的历史给出 `port_recabled` / `no_mac_table` /
+`mac_not_found`。
+
+> `LOCATE_HOP_DELAY`（默认 `0`，关闭）：每跳之间停顿若干秒，仅用于演示稳定
+> 复现读写交错，生产保持 `0`。
+
 ## 停下原因（review.reason）
 
 | reason | 含义 |
@@ -176,6 +216,8 @@ bash scripts/demo.sh
 ## 设计说明与限制
 
 - 两类历史只增不改（append-only），改接通过新登记体现，便于事后复核。
+- 每次定位读取的是开始时的快照水位（行 id 上界），定位期间的新提交不影响
+  本次定位、只影响之后的新查询，杜绝多跳之间新旧历史混用。
 - 改接失效窗口为 (采表时刻, 故障时刻]：采表时刻本身的登记不算"采表后"。
 - 每跳只查本机整表与本机端口登记，不校验对端交换机的反向登记（可作为后续增强）。
 - SQLite 单文件足够值班查询量级；如多实例并发写入量大，可平滑替换为外部数据库

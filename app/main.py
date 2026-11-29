@@ -34,6 +34,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     )
     app.state.db = db
     app.state.default_start = os.environ.get("DEFAULT_START_SWITCH", "agg-sw")
+    # 演示用：每跳之间停顿若干秒，制造可重复的读写交错窗口；0/未设置表示关闭
+    app.state.hop_delay = float(os.environ.get("LOCATE_HOP_DELAY", "0"))
 
     # ---------- 健康检查 ----------
 
@@ -125,7 +127,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def locate_ep(body: LocateIn, request: Request):
         fault_ts = parse_time(body.fault_time)
         start = body.start_switch or request.app.state.default_start
-        result = locate(db, start, body.mac, body.vlan, fault_ts)
+        result = locate(db, start, body.mac, body.vlan, fault_ts,
+                        hop_delay=request.app.state.hop_delay)
         return {
             "query": {
                 "mac": body.mac,

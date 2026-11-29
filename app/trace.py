@@ -9,20 +9,32 @@
    switch -> 沿交换机间链路走到下一台，继续。
 4. 回到已访问过的交换机（环路）或证据断开时，返回已走路径和
    首个需复查的交换机及原因。
+
+一致性：每次定位以**首次读取历史时已提交的记录**为准——开始时取一份快照
+水位，整表选择、改接核对、生效接线查询和后续交换机的追查都只用快照内的
+记录。定位进行中提交的整表补报 / 接线登记不影响本次定位（哪怕补录的采集
+或生效时刻早于故障时刻），只供提交完成后才开始的新查询按原规则使用。
 """
 from __future__ import annotations
+
+import time
 
 from .util import fmt_time
 
 MAX_HOPS = 64  # 保险丝；正常情况下环路检测会先触发
 
 
-def locate(db, start_switch: str, mac: str, vlan: int, fault_ts: float) -> dict:
+def locate(db, start_switch: str, mac: str, vlan: int, fault_ts: float,
+           hop_delay: float = 0.0) -> dict:
+    # 首次读取历史前固定快照：本次定位全程不混入定位期间新提交的记录。
+    snap = db.snapshot()
     path: list[dict] = []
     visited: list[str] = []
     current = start_switch
 
     while True:
+        if hop_delay:  # 仅演示用：拉开各跳间隔，便于交错写入；默认关闭
+            time.sleep(hop_delay)
         if current in visited:
             cycle = visited[visited.index(current):] + [current]
             return _stopped(
@@ -35,7 +47,7 @@ def locate(db, start_switch: str, mac: str, vlan: int, fault_ts: float) -> dict:
                             f"跳数超过安全上限 {MAX_HOPS}")
         visited.append(current)
 
-        tbl = db.latest_mac_table(current, fault_ts)
+        tbl = db.latest_mac_table(current, fault_ts, snap)
         if tbl is None:
             return _stopped(
                 path, current, "no_mac_table",
@@ -73,7 +85,8 @@ def locate(db, start_switch: str, mac: str, vlan: int, fault_ts: float) -> dict:
         port = entry["port"]
         hop["out_port"] = port
 
-        if db.has_recabling(current, port, tbl["collected_at"], fault_ts):
+        if db.has_recabling(current, port, tbl["collected_at"], fault_ts,
+                            snap):
             hop["stopped_here"] = True
             path.append(hop)
             return _stopped(
@@ -83,7 +96,7 @@ def locate(db, start_switch: str, mac: str, vlan: int, fault_ts: float) -> dict:
                 "（即使之后接回原处也不能用）",
             )
 
-        link = db.link_at(current, port, fault_ts)
+        link = db.link_at(current, port, fault_ts, snap)
         if link is None:
             hop["stopped_here"] = True
             path.append(hop)

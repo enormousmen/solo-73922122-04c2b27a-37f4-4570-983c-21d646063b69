@@ -8,6 +8,9 @@ services:
     environment:
       DB_PATH: /data/locator.db          # SQLite 落盘位置（卷内）
       DEFAULT_START_SWITCH: agg-sw       # /api/locate 缺省起始汇聚交换机
+      # 演示用：每跳停顿秒数，制造可重复的读写交错窗口（生产保持 0/不设置）。
+      # 跑 scripts/demo-interleaving.sh --remote 前可临时改为 0.4。
+      LOCATE_HOP_DELAY: "0"
     volumes:
       - locator-data:/data
     healthcheck:

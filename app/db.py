@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS port_links (
@@ -89,11 +90,40 @@ class Database:
             )
             return table_id
 
+    # ---------- 定位快照 ----------
+
+    def snapshot(self):
+        """取当前已提交记录的水位（两类表各自的最大行 id）。
+
+        一次定位自始至终只认这份快照：定位进行中即使有补报整表 / 登记接线
+        提交，也不会被本次定位读到，避免新旧历史混用造成的误报。补录记录
+        的采集 / 生效时刻哪怕早于故障时刻，也只对快照之后才开始的查询生效。
+        两条 MAX 在同一把锁内取，保证水位之间不会夹入写事务。
+        """
+        with self._lock:
+            max_link = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM port_links"
+            ).fetchone()[0]
+            max_table = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM mac_tables"
+            ).fetchone()[0]
+        return SimpleNamespace(max_link_id=max_link, max_table_id=max_table)
+
     # ---------- 定位用读取 ----------
 
-    def latest_mac_table(self, switch, fault_ts):
-        """截至故障时刻最后采到的整表（采集时刻相同取后入库的）。"""
+    def latest_mac_table(self, switch, fault_ts, snap=None):
+        """截至故障时刻最后采到的整表（采集时刻相同取后入库的）。
+
+        传入 snap 时只看快照水位以内、定位开始时已提交的整表。
+        """
         with self._lock:
+            if snap is not None:
+                return self._conn.execute(
+                    "SELECT * FROM mac_tables"
+                    " WHERE switch=? AND collected_at<=? AND id<=?"
+                    " ORDER BY collected_at DESC, id DESC LIMIT 1",
+                    (switch, fault_ts, snap.max_table_id),
+                ).fetchone()
             return self._conn.execute(
                 "SELECT * FROM mac_tables"
                 " WHERE switch=? AND collected_at<=?"
@@ -109,21 +139,45 @@ class Database:
                 (table_id, mac, vlan),
             ).fetchone()
 
-    def has_recabling(self, switch, port, collected_at, fault_ts) -> bool:
-        """命中端口在 (采表时刻, 故障时刻] 区间内是否存在任何改接登记。"""
+    def has_recabling(self, switch, port, collected_at, fault_ts,
+                      snap=None) -> bool:
+        """命中端口在 (采表时刻, 故障时刻] 区间内是否存在任何改接登记。
+
+        传入 snap 时只统计快照水位以内、定位开始时已提交的登记。
+        """
         with self._lock:
-            row = self._conn.execute(
-                "SELECT 1 FROM port_links"
-                " WHERE switch=? AND port=?"
-                "   AND effective_from>? AND effective_from<=?"
-                " LIMIT 1",
-                (switch, port, collected_at, fault_ts),
-            ).fetchone()
+            if snap is not None:
+                row = self._conn.execute(
+                    "SELECT 1 FROM port_links"
+                    " WHERE switch=? AND port=?"
+                    "   AND effective_from>? AND effective_from<=? AND id<=?"
+                    " LIMIT 1",
+                    (switch, port, collected_at, fault_ts,
+                     snap.max_link_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT 1 FROM port_links"
+                    " WHERE switch=? AND port=?"
+                    "   AND effective_from>? AND effective_from<=?"
+                    " LIMIT 1",
+                    (switch, port, collected_at, fault_ts),
+                ).fetchone()
             return row is not None
 
-    def link_at(self, switch, port, ts):
-        """某端口在指定时刻生效的接线登记（生效时刻相同取后登记的）。"""
+    def link_at(self, switch, port, ts, snap=None):
+        """某端口在指定时刻生效的接线登记（生效时刻相同取后登记的）。
+
+        传入 snap 时只取快照水位以内、定位开始时已提交的登记。
+        """
         with self._lock:
+            if snap is not None:
+                return self._conn.execute(
+                    "SELECT * FROM port_links"
+                    " WHERE switch=? AND port=? AND effective_from<=? AND id<=?"
+                    " ORDER BY effective_from DESC, id DESC LIMIT 1",
+                    (switch, port, ts, snap.max_link_id),
+                ).fetchone()
             return self._conn.execute(
                 "SELECT * FROM port_links"
                 " WHERE switch=? AND port=? AND effective_from<=?"
